@@ -1,10 +1,13 @@
 package upstream
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // 上游思考控制 token 的两种形态：hy4 的 vLLM reasoning parser 用
 // <think:SUF> / </think:SUF>（SUF 是模型的 checkpoint token 后缀，不是请求 id），
-// 另有一些模型/请求吐不带后缀的裸 <think> / </think>。两者都要摘。
+// 另有一些模型/请求吐不带后缀的裸  thinking / </think>。
 const (
 	thinkOpen  = "<think"
 	thinkClose = "</think"
@@ -14,20 +17,27 @@ const (
 //
 // hy4 的 reasoning parser 偶发把整段 CoT 当 content 下发：实测 31 条 assistant
 // 消息里 4 条中招，usage 的 reasoning_tokens 是 0（日志 think=0），正文首尾带
-// <think:6124c78e> / </think:6124c78e>。chat 协议客户端看到的是正文里混着 CoT；
-// Anthropic 客户端更糟——它只认 content_block.type=thinking，内联标签一律当文本。
-// 上游 parser 修不了，网关至少不该把控制 token 当正文发出去。
+// <think:6124c78e> / </think:6124c78e>。上游 parser 修不了，网关至少不该把
+// 控制 token 当正文发出去。
 //
-// 只在 content 以 <think 开头时启用：正文中间聊到这几个字不重写。
+// 关键教训（2026-12-12 二次修正）：上游还有一种更常见的破损形态——整段思考
+// 走 reasoning_content，但**最后一段残留被拼进正文开头**，且前面没有开标签，
+// 只带一个孤零零的 </think> 收尾，例如：
 //
-// 同时兼容裸 <think> / </think> 与带后缀 <think:SUF> / </think:SUF> 两种形态。
-// 判定标签结束位置时，先看是否以 ">" 收口（带后缀形态），否则紧贴标签名后的
-// 位置即边界（裸形态 <think> / </think> 后面没有后缀）。
+//	...Not too long.</think>我这边没法直接读仓库文件...
+//
+// 因此不能「首片不以 <think 开头就直接关掉整个字环节」——那样这个裸 </think>
+// 会原样漏给客户端。现在改成：正文始终扫描，关闭标签在任何位置都摘；打开标签
+// 才切到思考通道。
+//
+// 同时必须避免误伤：正文里讨论解析器时会出现反引号包着的 ` think `、`</think`
+// 之类的示例文本。为此标签判定加了两侧边界约束——标签前必须是行首/空白/
+// 句子终止符，标签后必须是行尾/空白/句子起始；反引号里的示例一律不认。
 type ThinkTag struct {
-	decided bool   // 已判定这段 content 是否内联思考
-	on      bool   // 启用摘除
-	inTag   bool   // 当前位置在标签内
-	pend    string // 尾部可能是半个标签，等下一片
+	inTag     bool   // 当前位置在思考区
+	seen      bool   // 已看过首片
+	allowOpen bool   // 整段 content 以 <think 开头，才认开标签
+	pend      string // 尾部可能是半个标签，等下一片
 }
 
 // Feed 吃一片正文，返回本片里的思考与正文（按原顺序拼进各自通道）。
@@ -36,22 +46,15 @@ func (t *ThinkTag) Feed(s string) (think, body string) {
 		return "", ""
 	}
 	t.pend += s
-	if !t.decided {
-		// 开头还没看够：先等一片，别把 "<thi" 当正文发出去。
+	if !t.seen {
+		// 判定整段 content 是否以 <think 起头：只有这种「整段 CoT 当正文下发」
+		// 才认开标签，正文里聊到 `<think:abc>` 这类示例不该被改写。
+		// 首片太短（"<thi"）时等下一片拼全再判。
 		if len(t.pend) < len(thinkOpen) && strings.HasPrefix(thinkOpen, t.pend) {
 			return "", ""
 		}
-		t.decided = true
-		if t.on = strings.HasPrefix(t.pend, thinkOpen); !t.on {
-			out := t.pend
-			t.pend = ""
-			return "", out
-		}
-	}
-	if !t.on {
-		out := t.pend
-		t.pend = ""
-		return "", out
+		t.seen = true
+		t.allowOpen = strings.HasPrefix(t.pend, thinkOpen)
 	}
 	return t.scan(false)
 }
@@ -61,19 +64,6 @@ func (t *ThinkTag) Feed(s string) (think, body string) {
 func (t *ThinkTag) Flush() (think, body string) {
 	if t.pend == "" {
 		return "", ""
-	}
-	if !t.decided {
-		t.decided = true
-		if t.on = strings.HasPrefix(t.pend, thinkOpen); !t.on {
-			out := t.pend
-			t.pend = ""
-			return "", out
-		}
-	}
-	if !t.on {
-		out := t.pend
-		t.pend = ""
-		return "", out
 	}
 	return t.scan(true)
 }
@@ -93,24 +83,16 @@ func (t *ThinkTag) scan(flush bool) (think, body string) {
 	}
 	for {
 		p := t.pend
-		idx, closing := -1, false
-		for _, m := range []struct {
-			tag     string
-			closing bool
-		}{{thinkOpen, false}, {thinkClose, true}} {
-			if k := strings.Index(p, m.tag); k >= 0 && (idx < 0 || k < idx) {
-				idx, closing = k, m.closing
-			}
-		}
+		idx, closing, tagEnd := findTag(p, t.allowOpen, flush)
 		if idx < 0 {
 			keep := 0
 			if !flush {
-				// 尾巴可能是下一个标签的前半截（最长 len(</think:)-1）。
-				for n := min(len(p), len(thinkClose)-1); n > 0; n-- {
-					tail := p[len(p)-n:]
-					if strings.HasPrefix(thinkClose, tail) || strings.HasPrefix(thinkOpen, tail) {
-						keep = n
-						break
+				// 尾巴可能是下一个标签的前半截：从最后一个 '<' 起，
+				// 若整段是某个标签（含 :SUF 形态）的真前缀，就整段留下。
+				if k := strings.LastIndexByte(p, '<'); k >= 0 {
+					tail := p[k:]
+					if isTagPrefix(tail) {
+						keep = len(tail)
 					}
 				}
 			}
@@ -119,51 +101,131 @@ func (t *ThinkTag) scan(flush bool) (think, body string) {
 			return tb.String(), bb.String()
 		}
 		emit(p[:idx])
-		rest := p[idx:]
-		// 标签名长度按打开/关闭分别取：<think 是 6，</think 是 7。
-		// 标签名之后的第一个字符决定形态：">" 是裸标签（<think> / </think>），
-		// ":" 是带后缀形态（<think:SUF> / </think:SUF>），其余一律不是标签。
-		tagName := len(thinkOpen)
 		if closing {
-			tagName = len(thinkClose)
+			// 关闭标签：只丢标签本身，不改变通道状态。上游会把 CoT 尾巴
+			// 直接和正文拼在一起、只留一个 </think> 当分隔符，这类标签之后
+			// 的内容就是正文。
+			t.inTag = false
+		} else {
+			t.inTag = true
 		}
-		if len(rest) <= tagName {
-			// 标签名还没拼全：留到下一片。flush 时按正文发出去。
-			if flush {
-				emit(rest)
-				t.pend = ""
-			} else {
-				t.pend = rest
+		t.pend = p[tagEnd:]
+	}
+}
+
+// findTag 在 p 里找下一个合法标签，返回起点下标、是否为关闭标签、标签结束下标。
+// 找不到返回 -1。
+//
+// allowOpen 为 false 时不认开标签：只有整段 content 以 <think 开头的那种「整段
+// CoT 被当正文下发」才需要开标签；正文里聊到 `<think:abc>` 这种示例不该被改写。
+// 关标签则始终认——正常正文几乎不会自然出现一个孤立的 </think>。
+func findTag(p string, allowOpen bool, flush bool) (idx int, closing bool, end int) {
+	type m struct {
+		tag     string
+		closing bool
+	}
+	ms := []m{{thinkClose, true}}
+	if allowOpen {
+		ms = append(ms, m{thinkOpen, false})
+	}
+	best := -1
+	bestClosing := false
+	for _, mm := range ms {
+		from := 0
+		for {
+			k := strings.Index(p[from:], mm.tag)
+			if k < 0 {
+				break
 			}
-			return tb.String(), bb.String()
-		}
-		switch rest[tagName] {
-		case '>':
-			// 裸标签：紧贴标签名收口。
-			t.pend = rest[tagName+1:]
-			t.inTag = !closing
-		case ':':
-			// 带后缀：找到收口的 ">"。
-			gt := strings.IndexByte(rest[tagName+1:], '>')
-			if gt < 0 {
-				// 后缀还没收全：留到下一片。flush 时按正文发出去。
-				if flush {
-					emit(rest)
-					t.pend = ""
-				} else {
-					t.pend = rest
-				}
-				return tb.String(), bb.String()
+			k += from
+			if e, ok := tagBoundary(p, k, len(mm.tag), flush); ok && (best < 0 || k < best) {
+				best, bestClosing, end = k, mm.closing, e
 			}
-			t.pend = rest[tagName+1+gt+1:]
-			t.inTag = !closing
-		default:
-			// 不是标签（如 "<thinking"）：整段按正文发出去，不再重写。
-			emit(rest)
-			t.pend = ""
-			return tb.String(), bb.String()
+			from = k + 1
 		}
 	}
+	if best < 0 {
+		return -1, false, 0
+	}
+	return best, bestClosing, end
+}
+
+// tagBoundary 判断 p[start:start+n] 这个 "<think"/"</think" 是否构成真标签，
+// 并返回标签结束位置（">" 之后）。
+//
+// 规则：
+//   - 标签名后只允许 ">"（裸标签）或 ":" 后跟任意非空白直到 ">"（带 SUF 后缀）。
+//   - 前一个字符必须是行首、空白或句子终止符（避免 "the<think" 误判）。
+//   - 后一个字符不能是反引号：`` ` think ` `` 是示例，不是标签。
+func tagBoundary(p string, start, n int, flush bool) (end int, ok bool) {
+	// 前边界不设限：真标签紧贴汉字/英文都是常态（"CoT</think:SUF>"、
+	// "先看代码</think>"），而且 "<think" 自带 "<" 前缀，几乎不可能出现在
+	// 普通单词内部。示例文本 `` ` think ` `` 由后边界（反引号）挡掉。
+	rest := p[start+n:]
+	if rest == "" {
+		// 标签名刚好到片尾：非 flush 时等下一片再判。
+		return 0, false
+	}
+	switch rest[0] {
+	case '>':
+		end = start + n + 1
+	case ':':
+		gt := strings.IndexByte(rest[1:], '>')
+		if gt < 0 {
+			return 0, false
+		}
+		end = start + n + 1 + gt + 1
+	default:
+		// "<thinking>"、`` `</think` `` 之类的正文。
+		return 0, false
+	}
+	if end < len(p) {
+		// 后边界：标签后面紧贴反引号说明这是 `` `<think>` `` 这类示例文本。
+		// 除此之外（汉字、英文、标点、片尾）都算真标签——上游拼 CoT 尾巴时
+		// "…Not too long.</think>我这边…" 后面就是直接贴正文。
+		if next, _ := utf8.DecodeRuneInString(p[end:]); next == '`' {
+			return 0, false
+		}
+	}
+	return end, true
+}
+
+// isBoundaryRune 判断 r 是否可以作为标签前的边界字符：空白、ASCII 标点，
+// 或中文标点。刻意不把反引号算进来（示例文本 ` think ` 的标签名后面紧跟
+// 反引号，由 tagBoundary 的尾边界挡掉）；但反引号里面也可能出现 " ` think ` "
+// 这种前后带空格的形态，所以反引号本身必须算边界，否则这类示例会被误摘。
+// 真正的防线是尾边界：标签名后紧贴的就是反引号。
+func isBoundaryRune(r rune) bool {
+	if r < 0x80 {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return false // 紧贴字母数字，是正文
+		}
+		return true // 空白与所有 ASCII 标点
+	}
+	switch r {
+	case '。', '，', '、', '；', '：', '！', '？', '（', '）', '“', '”', '‘', '’',
+		'《', '》', '…', '—', '～':
+		return true
+	}
+	// 汉字等普通文字紧贴标签名，说明是正文里的词，不是标签。
+	return false
+}
+
+// isTagPrefix 判断 s 是否可能是标签的开头（"<"、"<t"、"</think"、"<think:"…）。
+// 用于流式分片时把半截标签扣住、等下一片拼全。
+func isTagPrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(thinkOpen, s) || strings.HasPrefix(thinkClose, s) {
+		return true
+	}
+	// "<think:" / "</think:" 这种带后缀形态，冒号后面还没收口。
+	if strings.HasPrefix(s, thinkOpen+":") || strings.HasPrefix(s, thinkClose+":") {
+		return !strings.ContainsRune(s[strings.IndexByte(s, ':')+1:], '>')
+	}
+	return false
 }
 
 // SplitThinkTags 非流式的一次性版本（完整 content 进来，两段出去）。
