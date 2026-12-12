@@ -89,6 +89,41 @@ func stateSibling(stateFile, name string) string {
 	return filepath.Join(dir, name)
 }
 
+// sameDir 比较两个目录路径是否指向同一位置（Windows 大小写不敏感，
+// 用 Clean 归一后再比；不做符号链接解析，够用且不碰 IO）。
+func sameDir(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+// anchorRelativeDataPaths 把 cfg 里的相对数据路径解析到配置文件所在目录。
+//
+// 双击 exe 时进程 CWD 就是安装目录，相对路径恰好能写对；但被计划任务、wmic、
+// Windows 服务管理器拉起时 CWD 常常是 C:\Windows\System32，./data/ 就会解析
+// 到那里并一路 "Access is denied"，而账号状态、用量、积分全部落不了盘
+// ——故障只体现在日志里，很隐蔽。
+//
+// cfgPath 为空（配置文件缺失、退回默认+env 模式）时无从推断，保持原样。
+func anchorRelativeDataPaths(cfg *Config, cfgPath string) {
+	if cfgPath == "" {
+		return
+	}
+	anchor, err := filepath.Abs(filepath.Dir(cfgPath))
+	if err != nil {
+		return
+	}
+	resolve := func(p *string) {
+		if *p == "" || filepath.IsAbs(*p) {
+			return
+		}
+		*p = filepath.Join(anchor, filepath.FromSlash(strings.TrimPrefix(*p, "./")))
+	}
+	resolve(&cfg.StateFile)
+	resolve(&cfg.Admin.AuditFile)
+	if wd, werr := os.Getwd(); werr == nil && !sameDir(wd, anchor) {
+		log.Printf("[config] 数据目录锚定到配置文件所在目录 %s（进程 CWD 是 %s，相对路径会写不进去）", anchor, wd)
+	}
+}
+
 func main() {
 	prepareDesktopUI()
 	if handled, err := updater.HandleSelfUpdate(os.Args); handled {
@@ -142,6 +177,15 @@ func main() {
 				len(added), strings.Join(show, ", "), suffix)
 		}
 	}
+
+	// 相对数据路径一律锚定到配置文件所在目录，而不是进程 CWD。
+	//
+	// 双击启动时 CWD 就是安装目录，两者等价；但被计划任务 / wmic / 服务管理器
+	// 拉起时 CWD 往往是 C:\Windows\System32，./data/state.json 会解析到那里，
+	// 结果是 "mkdir data: Access is denied"、state.json 连续落盘失败——用量、
+	// 积分、账号状态全部丢失，而且只有翻日志才看得出来。这里提前归一化，
+	// 让数据始终落在 config.json 旁边。
+	anchorRelativeDataPaths(cfg, loadedFrom)
 
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
