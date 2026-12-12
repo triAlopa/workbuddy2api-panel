@@ -2,11 +2,12 @@ package upstream
 
 import "strings"
 
-// 上游思考控制 token 的两种形态（hy4 的 vLLM reasoning parser 用 <think:SUF> /
-// </think:SUF>，SUF 是模型的 checkpoint token 后缀，不是请求 id）。
+// 上游思考控制 token 的两种形态：hy4 的 vLLM reasoning parser 用
+// <think:SUF> / </think:SUF>（SUF 是模型的 checkpoint token 后缀，不是请求 id），
+// 另有一些模型/请求吐不带后缀的裸 <think> / </think>。两者都要摘。
 const (
-	thinkOpen  = "<think:"
-	thinkClose = "</think:"
+	thinkOpen  = "<think"
+	thinkClose = "</think"
 )
 
 // ThinkTag 把漏进正文的思考标签摘出来（issue #194）。
@@ -17,10 +18,11 @@ const (
 // Anthropic 客户端更糟——它只认 content_block.type=thinking，内联标签一律当文本。
 // 上游 parser 修不了，网关至少不该把控制 token 当正文发出去。
 //
-// 只在 content 以 <think: 开头时启用：正文中间聊到这几个字不重写。
+// 只在 content 以 <think 开头时启用：正文中间聊到这几个字不重写。
 //
-// shortcut: 只认带后缀的 <think:SUF> 形态，不带冒号的裸 <think> 不处理；
-// 另一个上游换了 parser 形态再放开。
+// 同时兼容裸 <think> / </think> 与带后缀 <think:SUF> / </think:SUF> 两种形态。
+// 判定标签结束位置时，先看是否以 ">" 收口（带后缀形态），否则紧贴标签名后的
+// 位置即边界（裸形态 <think> / </think> 后面没有后缀）。
 type ThinkTag struct {
 	decided bool   // 已判定这段 content 是否内联思考
 	on      bool   // 启用摘除
@@ -118,10 +120,15 @@ func (t *ThinkTag) scan(flush bool) (think, body string) {
 		}
 		emit(p[:idx])
 		rest := p[idx:]
-		gt := strings.IndexByte(rest, '>')
-		if gt < 0 {
-			// 标签还没收全：留到下一片。flush 时上游已经结束了，按正文发出去，
-			// 少一次改写好过丢内容。
+		// 标签名长度按打开/关闭分别取：<think 是 6，</think 是 7。
+		// 标签名之后的第一个字符决定形态：">" 是裸标签（<think> / </think>），
+		// ":" 是带后缀形态（<think:SUF> / </think:SUF>），其余一律不是标签。
+		tagName := len(thinkOpen)
+		if closing {
+			tagName = len(thinkClose)
+		}
+		if len(rest) <= tagName {
+			// 标签名还没拼全：留到下一片。flush 时按正文发出去。
 			if flush {
 				emit(rest)
 				t.pend = ""
@@ -130,8 +137,32 @@ func (t *ThinkTag) scan(flush bool) (think, body string) {
 			}
 			return tb.String(), bb.String()
 		}
-		t.pend = rest[gt+1:]
-		t.inTag = !closing
+		switch rest[tagName] {
+		case '>':
+			// 裸标签：紧贴标签名收口。
+			t.pend = rest[tagName+1:]
+			t.inTag = !closing
+		case ':':
+			// 带后缀：找到收口的 ">"。
+			gt := strings.IndexByte(rest[tagName+1:], '>')
+			if gt < 0 {
+				// 后缀还没收全：留到下一片。flush 时按正文发出去。
+				if flush {
+					emit(rest)
+					t.pend = ""
+				} else {
+					t.pend = rest
+				}
+				return tb.String(), bb.String()
+			}
+			t.pend = rest[tagName+1+gt+1:]
+			t.inTag = !closing
+		default:
+			// 不是标签（如 "<thinking"）：整段按正文发出去，不再重写。
+			emit(rest)
+			t.pend = ""
+			return tb.String(), bb.String()
+		}
 	}
 }
 
