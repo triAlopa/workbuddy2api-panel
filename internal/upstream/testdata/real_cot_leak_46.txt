@@ -1,0 +1,9 @@
+Hmm — bottom inset is 79 DIP (i.e., ~118 px) and work area height 881. That's odd: taskbar.mode="hidden" should remove the bottom inset. bottomInset=79 is larger than before (48). Something else is reserving bottom space — maybe the dock reservation (`dock.reserve=true`) now takes effect since mode != "normal" (should_reserve_dock_work_area). Let me check: dock.reserve=true + taskbar hidden → reserve dock area at bottom (~79 DIP = 118px ≈ dock height). Meanwhile the taskbar may be hidden or still visible.
+
+Let me verify by checking Shell_TrayWnd visibility and taking a screenshot.
+
+Yes: `should_reserve_dock_work_area(cfg.dock, false, taskbar_mode)` — with reserve=true and mode hidden, it reserves bottom for the dock. So the dock reserves 79 DIP at bottom. That's by design: dock replaces taskbar.
+
+Let me check if taskbar is actually hidden: FindWindow("Shell_TrayWnd") IsWindowVisible.
+
+And take a screenshot to verify visually.</think>

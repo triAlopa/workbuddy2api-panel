@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -38,6 +39,44 @@ type ThinkTag struct {
 	seen      bool   // 已看过首片
 	allowOpen bool   // 整段 content 以 <think 开头，才认开标签
 	pend      string // 尾部可能是半个标签，等下一片
+
+	// suspect：content 以英文起头，可能是上游漏出的 CoT 尾巴
+	// （reasoning_content 只吐了 1~2 个 token，剩下的整段塞进 content）。
+	// 这种内容先压在 susp 里不发正文，等 </think> 收口确认；压到 suspectMax
+	// 或流结束仍没有收口，说明就是普通英文正文，原样放出。
+	suspect bool
+	susp    strings.Builder
+}
+
+// suspectMax 是英文前缀的缓冲上限。实测漏出的 CoT 尾巴最长约 16K 字符，
+// 留一倍余量；超过还没见到 </think> 就不再等，避免英文正文被整段扣住。
+const suspectMax = 20000
+
+// headProbe 是判定「英文开头还是中文开头」需要的最小样本字节数。短于它时
+// 判不准（"Confi" 可能是英文 CoT，也可能只是英文正文的第一片），先攒着。
+const headProbe = 16
+
+// asciiLetters 数 s 里的 ASCII 字母个数（用于判断「这段像不像英文散文」）。
+func asciiLetters(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			n++
+		}
+	}
+	return n
+}
+
+// hasCJK 判断 s 里有没有汉字/假名/谚文。有就说明是中文正文，不必再等样本。
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Feed 吃一片正文，返回本片里的思考与正文（按原顺序拼进各自通道）。
@@ -53,8 +92,16 @@ func (t *ThinkTag) Feed(s string) (think, body string) {
 		if len(t.pend) < len(thinkOpen) && strings.HasPrefix(thinkOpen, t.pend) {
 			return "", ""
 		}
+		// 英文/中文的判定至少要看 headProbe 个字节才准。只有「已经有几个字节、
+		// 且像英文散文」时才值得攒：像 "xA" 这种两个字节的碎片立即放行，
+		// 否则普通短分片会被扣到流结束（也会打乱块结构）。
+		if len(t.pend) < headProbe && len(t.pend) >= 5 &&
+			asciiLetters(t.pend) >= 2 && !hasCJK(t.pend) {
+			return "", ""
+		}
 		t.seen = true
 		t.allowOpen = strings.HasPrefix(t.pend, thinkOpen)
+		t.suspect = !t.allowOpen && looksLikeEnglishHead(t.pend)
 	}
 	return t.scan(false)
 }
@@ -62,22 +109,38 @@ func (t *ThinkTag) Feed(s string) (think, body string) {
 // Flush 吐出尾部残留。流结束（或非流式吃完一次）时必须调用，否则最后几个
 // 字符会丢。
 func (t *ThinkTag) Flush() (think, body string) {
-	if t.pend == "" {
-		return "", ""
+	think, body = t.scan(true)
+	if t.suspect {
+		// 流结束仍没等到 </think>：压在 susp 里的是正常正文，按原顺序放回。
+		body = t.susp.String() + body
+		t.susp.Reset()
+		t.suspect = false
 	}
-	return t.scan(true)
+	return think, body
 }
 
 // scan 消费 t.pend。flush=false 时把可能是半个标签的尾巴留在 pend 里等下一片。
 func (t *ThinkTag) scan(flush bool) (think, body string) {
 	var tb, bb strings.Builder
+	// suspOut 是压在 susp 里、最终确认属于思考的那段内容。它必须排在 tb
+	// 之前——susp 存的是更早到达的字节。
+	var suspOut string
 	emit := func(s string) {
 		if s == "" {
 			return
 		}
-		if t.inTag {
+		switch {
+		case t.inTag:
 			tb.WriteString(s)
-		} else {
+		case t.suspect:
+			t.susp.WriteString(s)
+			if t.susp.Len() > suspectMax {
+				// 压了这么久还没见到 </think>，不是 CoT 尾巴，原样放回正文。
+				bb.WriteString(t.susp.String())
+				t.susp.Reset()
+				t.suspect = false
+			}
+		default:
 			bb.WriteString(s)
 		}
 	}
@@ -98,19 +161,62 @@ func (t *ThinkTag) scan(flush bool) (think, body string) {
 			}
 			emit(p[:len(p)-keep])
 			t.pend = p[len(p)-keep:]
-			return tb.String(), bb.String()
+			return suspOut + tb.String(), bb.String()
 		}
 		emit(p[:idx])
 		if closing {
-			// 关闭标签：只丢标签本身，不改变通道状态。上游会把 CoT 尾巴
-			// 直接和正文拼在一起、只留一个 </think> 当分隔符，这类标签之后
-			// 的内容就是正文。
+			// 关闭标签：丢标签本身。上游会把 CoT 尾巴直接和正文拼在一起、
+			// 只留一个 </think> 当分隔符，所以标签之后的内容是正文。
 			t.inTag = false
+			if t.suspect {
+				// 收口了：压在 susp 里的那段英文就是 CoT 尾巴，整体转思考通道。
+				suspOut = t.susp.String()
+				t.susp.Reset()
+				t.suspect = false
+			}
 		} else {
 			t.inTag = true
 		}
 		t.pend = p[tagEnd:]
 	}
+}
+
+// looksLikeEnglishHead 判断 content 开头是否像英文思维链。
+//
+// 依据很简单：这个模型（deepseek-v4.1）用英文思考、用中文作答。所以只要开头
+// 是纯英文，就可能是被漏成正文的 CoT；开头一出现汉字就立刻否决，中文正文
+// 因此完全不受影响（零缓冲、零延迟）。
+//
+// 代价：用户用英文提问、模型也用英文作答时，首字会被压到见到 </think>
+// 或缓冲上限为止。这种情况在中文用户的使用里很少，且内容本身不会错。
+func looksLikeEnglishHead(s string) bool {
+	if len(s) < headProbe {
+		// 样本太短判不准：按普通正文处理，标签摘除仍然兜底。
+		return false
+	}
+	if len(s) > 128 {
+		s = s[:128]
+	}
+	letters, visible := 0, 0
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			letters++
+			visible++
+		case r < 0x80:
+			if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
+				visible++
+			}
+		case unicode.Is(unicode.Han, r), unicode.Is(unicode.Hiragana, r),
+			unicode.Is(unicode.Katakana, r), unicode.Is(unicode.Hangul, r):
+			// 有汉字/假名/谚文就不是英文 CoT。
+			return false
+		}
+	}
+	if letters < 12 || visible == 0 {
+		return false
+	}
+	return float64(letters)/float64(visible) >= 0.7
 }
 
 // findTag 在 p 里找下一个合法标签，返回起点下标、是否为关闭标签、标签结束下标。

@@ -1,0 +1,7 @@
+Important: the menubar has a **split-wing mode** (`split`) — two compact glass capsules (left wing + right wing) instead of a full-width bar, with the middle passing clicks through. That's exactly the "胶囊状悬浮" look they want at the top.
+
+Let me find what enables `split`. grep in menubar.rs for `split` definition.
+
+Also `should_reserve_menubar_work_area` — check whether it accounts for hide_mode. Let me read that function (probably in macdesk-core menubar metrics or in main). Grep.
+
+Let me look at menubar.rs:470-500 for how split is computed.</think>顶栏还有个**分翼模式**（左右两个胶囊，中间点击穿透），这更接近你想要的样子。我确认下它是怎么开启的。

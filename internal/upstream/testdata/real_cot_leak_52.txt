@@ -1,0 +1,38 @@
+Confirmed the key mechanism:
+
+- `should_reserve_dock_work_area` returns **false whenever hide_mode != "never"** (line 92-94).
+- So with `dock.hideMode = "dodge"`, the dock stops reserving the bottom 79 DIP → no full-width strip → the dock swapchain tight-crops to the icon shelf = **胶囊状**, floating above windows.
+
+- Menubar `hide_mode`:
+  - `dodge` = 桌面显示、有最大化窗口就自动隐藏（并回收 32px 工作区）
+  - `always` = 一直隐藏，顶部悬停才出现
+
+The user wants: 胶囊悬浮 + 全屏/最大化时隐藏。So:
+- `menubar.hideMode`: `never` → `dodge` (hides with maximized/fullscreen windows). Keep `menubar.reserve = false`? With dodge, the code "reclaims 32px work area" — meaning when hidden, work area is full. But if `reserve` is false already, then it never reserves. Let me check main.rs lines 4286-4303 to see how reserve + hide interplay. Actually with hideMode=dodge and reserve=true, the bar reserves only when visible, and reclaims when hidden — that's ideal (no overlap when visible, no gap when hidden). Setting reserve=true + dodge = best of both.
+
+Hmm, earlier the user chose reserve=false because the bar wasn't drawing. Now with dodge: on desktop the bar shows and reserves 48px (windows sit below it — good, no overlap); when you maximize a window, the bar auto-hides and the window gets full height (no gap!). That's precisely "像 macOS" behavior.
+
+But careful: does "dodge" trigger on *maximized* windows only, or fullscreen too? `should_hide_menubar(hide_mode, primary_has_maximized)`. So maximized. For true fullscreen (F11), the window isn't "maximized" but covers the screen — the menubar may stay. Hmm. "always" hides regardless and reveals on top-edge hover.
+
+The user asked: "要么全屏应用直接隐藏吧" — they want it hidden for fullscreen apps. `dodge` covers maximized; `always` covers everything but then it's hidden even on the desktop (not "像桌面一样胶囊悬浮"). So `dodge` is the closer match, with fallback: hovering the top edge reveals it anyway (per menubar code: `revealed_or_revealing` with hot zone 0..42px).
+
+So plan:
+- dock.hideMode: never → dodge (capsule, floats, hides when a window overlaps it)
+- dock.reserve: true → false? Not needed since dodge forces reserve=false anyway (line 92). Keep as is; but for clarity set false. Actually leave reserve=true — harmless, and if they switch back to never later they'd want it. Hmm, cleaner: set reserve=false so behavior is unambiguous. I'll leave it true, since dodge overrides. Simpler = fewer changes. Actually no: leaving true is fine and self-documenting.
+
+Wait — but with reserve=false effect, does the dock drop its full-width bar? Yes: line 1389-1394 in dock.rs: full-width strip only drawn when `should_reserve_dock_work_area(...)` is true. With dodge → false → tight crop → capsule.
+
+- menubar.hideMode: never → dodge.
+- menubar.reserve: false → true? With dodge, reserve applies when visible (32 DIP). Let me verify main.rs logic at 4286-4303.
+
+Let me read that block to be sure that reserve + dodge works as intended (bar visible on desktop reserving space, hidden on maximized reclaiming).
+
+Let me read main.rs around 4280-4320.
+
+Then apply, restart, screenshot.
+
+Also "胶囊状悬浮" for the menubar? The menubar in "分翼悬浮" style... the screenshot shows a full-width dark bar. Maybe there's a menubar style option (logoStyle/brandStyle) or "分翼" style when not reserving? Let me check menubar.rs for how width is computed (full-width vs winged). README says "分翼悬浮玻璃顶栏" — perhaps when reserve=false it renders as two floating wings. Hmm, in our screenshot the bar looked full-width dark, but maybe that IS the winged style with wings spanning most of the width.
+
+Let me check menubar.rs around window sizing to see if there's a mode where it becomes a compact capsule. Search for "wing" or width computation.
+
+Given time, let me read main.rs 4280-4310 and menubar width logic quickly.</think>

@@ -1,0 +1,138 @@
+Confirmed: the right side of the top strip is pure wallpaper (dark blue gradient), no menu bar content (no clock, no battery, no CPU). So the menu bar isn't rendering at all, and neither is the dock.
+
+Wait a moment. But maybe the Chrome window was maximized *over* the menu bar, and the strip we see is Chrome's own border... no: the strip shows wallpaper and desktop icons — that's desktop, not Chrome.
+
+Hmm, however! Reconsider: Chrome maximized with work area top=48 → Chrome occupies y=48..1440. Above Chrome at y=0..48 we see the desktop (wallpaper + 2 desktop icons). Correct.
+
+So: the top 48px is bare desktop. MacDesk reserved it but draws nothing. That's exactly the complaint.
+
+Now why? Possibilities:
+1. MacDesk UI is broken (nothing renders anywhere) — dock also missing.
+2. MacDesk is intentionally... no.
+
+So the whole glass UI doesn't render. This is likely a real bug in this environment: renderer=WARP with "low-memory" mode perhaps failing on this GPU/monitor setup, or a DComp surface issue at 4K-ish? The hidden macdesk window at 0,0 3840x2160 (layered, invisible) is suspicious — 3840x2160 is exactly 4K, maybe it's a WARP offscreen surface for the virtual display, or a "desktop widget layer" spanning a virtual 4K canvas.
+
+Wait: maybe the widgets are positioned at x=2008..2542 physical but they're being drawn on a 3840x2160 canvas whose origin maps differently → off-screen. That is, MacDesk thinks the screen is 3840x2160 (4K) while actual is 2560x1440 → everything is drawn outside the visible area or scaled wrongly. The widgets' configured coordinates 2008, 57 fit a 2560-wide screen though.
+
+Hmm, could MacDesk be choosing the wrong monitor? "launchOnSourceMonitor": true.
+
+Wait, maybe the screen resolution changed after MacDesk started (e.g., user changed scaling, or the display reconfigured) and MacDesk didn't re-adjust. In the first user screenshot, the browser window occupied the full 2560 width with a small strip — consistent.
+
+Let me now think about what's actionable for the user:
+
+Option A (quick relief): Turn off the work-area reservation so the empty 48px strip disappears:
+- 偏好设置 → 顶部菜单栏 → 取消「预留工作区」(menubar.reserve=false)。But if the UI doesn't render, they can't reach 偏好设置... The UI doesn't render, so they can't even open settings! Although maybe UI renders and only *some* surfaces fail — the user did get to a browser and browse; earlier they may have interacted with MacDesk settings (config has firstRun=false, solidSettings=true, customized pins...). Actually, the config shows heavy customization (pins, widgets positioned, island modules) — that looks like defaults except pins. Hmm, pins were auto-detected ("pin-rec-N" ids).
+
+Realistically: the user just installed the portable build (they were on the releases page downloading it), ran it, and now the screen has an empty 48px band, no dock, no menu bar.
+
+Given the situation, the most useful response:
+1. Explain what the band is: MacDesk's 顶部菜单栏 工作区预留 (menubar.reserve=true, 32 DIP = 48px at 150%), designed to keep the bar always visible.
+2. Report the real problem: the bar (and dock, widgets) aren't rendering on this machine — evidence: pixel inspection of their screenshot + window enumeration showing 48px reservation with layered windows present but blank. This is the "没调试过" part: this build's WARP/low-memory rendering path is failing here.
+3. Offer immediate fix: restore work area / quit MacDesk, or restart MacDesk (which may re-create surfaces). And optionally set reserve=false in config.
+
+Wait — before concluding, note something important: MacDesk's own config says renderer "low-memory" and the log says WARP = "Microsoft Basic Render Driver" — that's the *software* fallback. On a machine with an NVIDIA/AMD GPU (nvcontainer, atieclxx present), MacDesk should be able to use hardware GPU ("可在设置中切换匹配主显示器的硬件 GPU").
+
+Hmm, "Microsoft Basic Render Driver" — that means the machine might be running the display through... Actually, WARP is always available; MacDesk defaults to WARP.
+
+Could the empty strip be because the glass bar is drawn with nearly-zero alpha when `adaptiveBackdrop` fails? Whatever the cause, the user needs a working UI.
+
+Practical next step: verify whether MacDesk's windows contain pixels via PrintWindow(PW_RENDERFULLCONTENT). If PrintWindow gives an image with content → the UI IS on screen and my/user's capture analysis is wrong. But the user's own screenshot clearly shows wallpaper... unless their screenshot tool also can't capture DComp layers (many tools can't! e.g., Snipping Tool can, but some GPU capture tools miss overlays). Hmm! That's a real possibility: their screenshot may be missing DComp content too.
+
+Ugh. So both my capture and possibly theirs could be blind to MacDesk's layers.
+
+Decisive test: PrintWindow with PW_RENDERFULLCONTENT on MacDesk's menubar HWND. If content appears → UI renders fine, and the "empty strip" perception comes from the glass bar being nearly transparent over the wallpaper (glassOpacity 76... hmm that's fairly opaque though).
+
+Hmm wait. glassOpacity=76 with "liquid" style... 76% opacity should be quite visible.
+
+Let me just do the PrintWindow test on menubar (0x330F36 / the 2561x48 one) and dock (0x4F031C). Also try DWM thumbnail-free approach: DwmGetWindowAttribute DWMWA_EXTENDED_FRAME_BOUNDS.
+
+Actually here's a cleverer trick: temporarily change the wallpaper? No.
+
+Alternative decisive test: ask MacDesk itself. It has a settings UI; if UI renders, the user can click. But I can't see.
+
+Hmm, what about this: use the app's own logs with debug=true to see if draw calls happen? Requires restart.
+
+Better pragmatic approach: I'll ask the user a single targeted question — "屏幕上你现在还能看到程序坞（底部图标条）和顶栏的时间/CPU 吗？" — because they're the only one who can see the truth. Meanwhile, I can also just recommend the fix.
+
+But hold on, the user may be annoyed by questions. Their question is "为什么上面留一大截？" — they want an explanation and probably a fix.
+
+Best answer structure:
+1. Explain: that 48px = MacDesk 顶部菜单栏的「预留工作区」(32 DIP × 150% DPI)，所以最大化窗口都被顶下去。
+2. Tell them how to remove it: 偏好设置 → 顶部菜单栏 → 关闭「预留工作区」; 或 Alt+T / 退出 MacDesk。
+3. Point out the bigger issue if the bar/dock are blank: this is the fresh-build rendering path (WARP + low-memory) — and give quick remedy: 在设置里把渲染器切到独显/硬件，或重启 MacDesk。
+
+But I should verify #3 before asserting. Let me do the PrintWindow test — it's cheap and decisive-ish.
+
+Let me write C# to PrintWindow each macdesk HWND into a bitmap and report mean luminance / unique colors. If the bitmap is all one color → nothing drawn. Actually PrintWindow for DComp windows returns black usually, inconclusive. Hmm. But if it returns actual content (glass bar with clock), that's proof UI works.
+
+Alternative: DwmGetWindowAttribute DWMWA_CLOAKED — tells if window is cloaked (not composed). If cloaked=1 → window not rendered by DWM → truly invisible. That's a good signal! Let me check cloaked state for macdesk windows. Also check if the window is on a different virtual desktop.
+
+Also check the desktop wallpaper: if the strip shows raw wallpaper with sharp desktop icons, and the menu bar were composited there, the icons would be blurred/covered — because a 48px bar at 76% opacity would tint them strongly. Desktop icons visible at ~y=20..40 within strip → they're NOT covered by any bar. Unless adaptiveBackdrop makes the bar fully transparent... but "glassOpacity 76" applies.
+
+Hmm, but wait: the desktop icons visible in the strip — desktop icons are drawn on the desktop (behind everything). If a layered bar covered that area with 76% opacity glass, icons would be heavily dimmed but might still be faintly visible... In the zoomed crop, the cyan folder and recycle bin look FULLY bright/saturated, not dimmed. So no glass over them.
+
+Therefore: MacDesk's bar is not drawn over that area. The windows exist (layered, "visible") but their composition target isn't showing.
+
+But then why the reservation? The reservation comes from the appbar message (independent of rendering).
+
+Also the dock isn't drawn. If the dock were drawn, the bottom of the screenshot would show glass + icons; the radio... In the user's dock crop, page content only → dock not drawn.
+
+So conclusion: MacDesk's DComp rendering produces nothing visible in this environment. Its appbar reservation still applies → empty 48px strip.
+
+Hmm, one more consideration: maybe MacDesk draws into a D3D11 swapchain that fails on WARP because "Microsoft Basic Render Driver" + 150% DPI + 2560x1440... The log line says renderer=WARP. Since a discrete GPU exists, the user can switch to hardware in settings — but they can't see the settings UI!
+
+Actually, maybe the UI DOES render and only my analysis is off... Let me do one more independent check: enumerate windows and check DWMWA_CLOAKED, and also check whether the menubar window has WS_EX_TOPMOST and its z-order relative to Chrome'topmost. Hmm.
+
+Better independent check: use `GetPixel`? No, GDI blind.
+
+Alternative: use DWM-based capture via `Windows.Graphics.Capture` in PowerShell is hard.
+
+Alternative: Use `dwmapi`'s DwmGetWindowAttribute DWMWA_CLOAKED. If cloaked==0 and window is visible + layered with alpha 255, DWM composes it → it must be on screen. Then the strip's raw wallpaper would be impossible... unless the window's DComp visual has fully transparent content (i.e., drawing produces nothing → transparent).
+
+That's plausible: the window is composed, but the swapchain contents are transparent/empty → invisible. This happens when D3D11 device creation fails or the swapchain never presents (e.g., WARP + low-memory mode bug).
+
+So: request: the app draws nothing. Root cause likely the "low-memory" renderer + WARP combination on this display.
+
+Let me check DwmGetWindowAttribute cloaked + layered attributes (alpha) for the macdesk windows to solidify, and check the 3840x2160 invisible window (which might be the actual DComp target that's mis-sized).
+
+Hmm, 3840x2160 at (0,0), invisible, layered — this is likely the "桌面小组件层" or the main composition window sized to a 4K virtual canvas. If MacDesk thinks the display is 3840x2160, then all its UI is drawn into a 4K canvas while the visible 2560x1440 area shows only the top-left part → the menu bar (drawn at its own size 2561x48) hmm.
+
+Wait, actually that 4K window is interesting: if MacDesk renders its UI into a 4K-sized surface, then the top strip would show the bar's top-left corner... but we see wallpaper.
+
+I've spent a lot; time to get user ground truth with a quick question AND provide the explanation + fix. Actually — I can do better: I can test the fix myself! If I set menubar.reserve=false and restart MacDesk, the 48px strip disappears → user's immediate complaint solved. But restarting their app changes state; still reversible and it directly addresses their complaint. Risky-ish but reasonable? They asked "why", not "fix it". I'd rather explain, propose, and let them choose — but the user's tone ("很难受") suggests they want it fixed.
+
+Hmm, but there may be a much simpler explanation I'm missing: maybe MacDesk UI IS rendering but the user is looking at a *second monitor* or... no.
+
+Wait wait wait. Look at the user's screenshot again: the strip at top: wallpaper + 2 desktop icons. But ALSO: at the very top-left of their screenshot, in the earlier full view, I saw a cyan square icon and a recycle-bin-like icon — consistent.
+
+And in MY capture (full.png), the top strip was dark (#0d0d0d) with 2 icons at x≈35..185, i.e., SAME two desktop icons (cyan folder + recycle bin) at the same place — because the desktop is visible there in my capture too. And the DSH window starts at y=48. So both captures agree: the top 48px shows the desktop, not a MacDesk bar.
+
+But my capture is GDI and can't see DComp... yet it DOES show the desktop wallpaper?? GDI BitBlt of the screen shows DWM-composed desktop for regular windows; DComp overlays may be excluded. So my capture shows desktop + regular windows, missing DComp overlays → consistent with MacDesk UI being DComp (invisible in capture) OR not drawn at all. Can't distinguish.
+
+The user's capture: unknown tool, possibly also DWM/DirectX-based (Windows 11 Snipping Tool uses DWM capture and DOES capture DComp overlays usually... actually Snipping Tool captures what's composed, including overlay windows, though hardware overlay planes may be missed).
+
+Hmm, their capture also shows wallpaper + desktop icons where the bar should be, plus at the top of the FIRST user screenshot the strip looked light-gray... which suggests their capture did include the desktop wallpaper.
+
+If their tool misses DComp planes, then MacDesk's bar/dock might actually be visible to their eyes but missing in the screenshot! In that case the user's complaint "上面留一大截" would still be about the 48px reservation — but they'd see the bar too and would phrase it differently ("顶栏挡着"/"上面空"). Hmm, "为什么上面留一大截" sounds like they see empty space.
+
+I need to ask. One question, 2-3 options, quick. That's cheap and decisive: "你现在屏幕上，MacDesk 的顶栏（带时间和 CPU 的玻璃条）和底部的程序坞，看得见吗？" Options: 都看不见 / 顶栏看得见程序坞看不见 / 都看得见.
+
+Given time constraints, let me do BOTH: ask the question, and in the same message explain the 48px reservation + give the config-level fix path. Actually ask_user_question is a tool call; I can also include explanation in the message before it? The tool call ends the turn with a question. I can put explanation text before calling it... the text goes in my message with the tool call. Yes.
+
+Hmm, but maybe I should first check cloaked state to have better info. Let me do the cloaked check quickly, then ask.
+
+Actually let me reconsider — is there any chance the MacDesk UI is fine and what the user sees is that the macOS-style bar exists but is *empty of content* (logo/menus/clock missing)? In their screenshot, the strip has NO bar at all (raw wallpaper). Even an empty glass bar would be a visible tinted band with rounded pill shape. None.
+
+OK, decisive check via DWMWA_CLOAKED + also check whether the macdesk windows have any visible non-transparent pixels using DWM's "DwmGetWindowAttribute DWMWA_EXTENDED_FRAME_BOUNDS"... not pixel content.
+
+Let me just ask the user. It's the honest, efficient path. But make the question useful and pair it with the explanation.
+
+Actually, better idea for ground truth without bothering the user much: use Windows' built-in `Snipping Tool`? No. Use `PrintWindow` with PW_RENDERFULLCONTENT on the menubar HWND — for DComp windows this usually returns the window's content as rendered by DWM (it asks DWM for a snapshot). I recall PW_RENDERFULLCONTENT works for many UWP/DComp windows. Let's try it: cheap, and if it returns wallpaper-like content vs glass content, we learn something.
+
+Let me do: PrintWindow on menubar hwnd → save PNG → view. If it shows a glass bar with clock → UI works, and the strip perception is a capture artifact. If black/transparent → inconclusive but likely broken.
+
+Get HWND for the 2561x48 window: from enumeration it's one of macdesk windows; I need the handle. Let me re-enumerate and pick macdesk windows, print handles, then PrintWindow each.
+
+Let's do it in one script: find macdesk windows (procid 25340), for each with H>20: PrintWindow into bitmap, compute average luminance and save PNG for the menubar (H between 40 and 60, W>2000).
+
+Then view.</think>顶栏和程序坞在两张截图里都看不见，只剩裸壁纸。我用 PrintWindow 直接把 MacDesk 顶栏窗口自己的像素抓出来，判断是“没画”还是“截图抓不到”。
