@@ -226,6 +226,9 @@ func (s *Scheduler) checkinRetryLoop(ctx context.Context, pending []string, dela
 					logfmt.Label(uid, a.Nickname), err)
 			}
 		}
+		if called {
+			s.NotifyCheckinSummary()
+		}
 		pending = still
 		if len(pending) == 0 {
 			return

@@ -1410,6 +1410,9 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	resp["credits"] = remain
 	resp["credits_total"] = total
 	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
+	if p.cfg.Scheduler != nil {
+		p.cfg.Scheduler.NotifyCheckinSummary()
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

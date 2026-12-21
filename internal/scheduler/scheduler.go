@@ -795,6 +795,7 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 	s.RunStreakBonusNow()
 	// 补签放在本批收尾之后：不阻塞主排程（后台 goroutine），且只在真有瞬时失败时启动。
 	s.startCheckinRetry(ctx, retryUIDs)
+	s.NotifyCheckinSummary()
 }
 
 // RunActivityNow 立即对池内所有可用账号执行一次对话活跃上报。
