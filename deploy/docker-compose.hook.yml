@@ -1,0 +1,9 @@
+services:
+  wb2api:
+    image: workbuddy2api-panel:checkin-hook
+    environment:
+      - TZ=Asia/Shanghai
+      - WB2A_LISTEN=0.0.0.0:7863
+      - WB2A_CHECKIN_NTFY_URL=${WB2A_CHECKIN_NTFY_URL:-}
+      - WB2A_CHECKIN_NOTIFY_DELAY=10m
+      - GOMEMLIMIT=128MiB

@@ -1,0 +1,2 @@
+FROM ghcr.io/misakano7545/workbuddy2api-panel:latest
+COPY wb2api /app/wb2api
