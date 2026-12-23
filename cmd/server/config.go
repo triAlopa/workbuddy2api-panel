@@ -19,8 +19,10 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
+	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/prompt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
+	"github.com/misakano7545/workbuddy2api-panel/internal/server"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -37,6 +39,9 @@ type Config struct {
 	DNSServers []string `json:"dns_servers,omitempty"`
 
 	Panel struct {
+		// Path 面板对外访问路径（x-ui 风格隐藏入口）：只改外层挂载前缀，面板内部
+		// 路由仍是 /panel/*。缺省 "/panel"；改了需重启。鉴权不变，隐藏不等于凭据。
+		Path string `json:"path"`
 		// PackageDetailLimit 积分构成页单账号默认展示的最近到期包数；<=0 回落 5。
 		PackageDetailLimit int `json:"package_detail_limit"`
 		// PollIntervalSec 面板自动刷新间隔（秒）。0 = 用前端缺省（5s）；
@@ -373,7 +378,8 @@ type Config struct {
 		LoginBindProxy bool `json:"login_bind_proxy"`
 
 		// ProxyExitLookup 代理健康探测时经该代理查一次出口画像（国家 / 住宅或机房 / ISP，
-		// proxypool/intel.go），缺省 false，热生效。每个节点每 6 小时一次第三方请求（ip-api 免费档仅明文 HTTP）。
+		// proxypool/intel.go），缺省 true，热生效。每个节点每 6 小时一次第三方请求（ip-api 免费档仅明文 HTTP）；
+		// 不想让代理节点访问第三方时显式写 false。
 		ProxyExitLookup bool `json:"proxy_exit_lookup"`
 		// SanitizeBrandScope 身份类规则（品牌词）作用域："identity" = 仅 system/developer（默认）；
 		// "all" = 所有消息角色（含 user / assistant / tool，会上游改写用户原文，慎用）。
@@ -424,6 +430,11 @@ type Config struct {
 		// 翻倍、客户端首字被探测轮整段拖住（issue #396）。关掉后不探测不检索不注入，
 		// 直接按普通对话跑，模型靠自身知识回答。热生效（livecfg 快照，取反成 WebSearchOff）。
 		HostedWebSearchEnabled bool `json:"hosted_web_search_enabled"`
+		// ToolOnlyEnabled 安全续写救援（模型刚看完工具结果只写一句就 stop 时，补发一次
+		// 只采纳 tool_calls 的续写）的总开关，缺省 true，面板/配置保存后经 livecfg 热生效。
+		// 关后行为回到「模型说停就停」；声明了 SendToUser 这类显式外发工具的 Agent 会话
+		// 即使开启也会自动豁免（见 server.bodyDeclaresUserDeliveryTool）。
+		ToolOnlyEnabled bool `json:"toolonly_enabled"`
 
 		// BusyRetry 6020/6021 渠道排队时，先在网关内按上游 retry_after 等一轮再试一次，
 		// 避免把「等 40 秒就好」的排队当成不可重试错误甩给客户端（默认 true）。
@@ -610,6 +621,17 @@ type Config struct {
 		// 不按到期时间排序、与批次金额无关（issue #101 对齐实现口径）。
 		// 关闭后完全不使用到期信息选号。
 		PreferExpiring bool `json:"prefer_expiring"`
+		// ExpiringTodayFirst 到期积分优先清仓（硬路由总开关，默认 false，热生效）。
+		// 开启后选号在可用候选里硬选「窗口内到期批次最早」的账号，把即将过期的
+		// 积分先烧掉；该账号窗口桶扣完后切下一个窗口内到期账号，全部烧完后回退既有
+		// 加权/策略路由。硬路由期间临时忽略保留积分/积分保底（允许烧穿）并绕过
+		// 会话粘性；禁用/暂停/冷却/模型规则/在途上限/当日积分预算仍然生效。
+		// 窗口由 ExpiringFirstDays 控制（默认 1 = 仅今日，与旧版行为一致）。
+		ExpiringTodayFirst bool `json:"expiring_today_first"`
+		// ExpiringFirstDays 硬路由到期窗口天数（含今天在内的 CST 自然日，1..7，默认 1）：
+		// 1 = 仅今日；2 = 今日+明日；3 = 今日+明日+后天；7 = 今日起 7 天。
+		// 仅在 expiring_today_first 开启时生效；越界/≤0 在 normalize 夹紧到 1..7；热生效。
+		ExpiringFirstDays int `json:"expiring_first_days"`
 		// ExpiringSoon 快过期积分窗口（如 "720h"=30天）：签到/余额刷新时，到期时间在
 		// 此窗口内的批次令账号命中上述加权；窗口开大 → 命中账号变多、
 		// 偏好被稀释。空/0 = 禁用该加权门槛。
@@ -714,6 +736,23 @@ type Config struct {
 		// MaxMessages 消息条数超过该值的请求不参与粘性绑定（池内轮换），默认 0 = 不限。
 		// 只给「超大 body 稳定复现断连」的部署用；开启后这类对话每轮 miss 前缀缓存。
 		MaxMessages int `json:"max_messages"`
+		// SmartTTL 智能设定会话粘性：按模型缓存时间统计自动应用建议 TTL，默认 true。
+		// 关闭后停止自动更新，TTL 按「手动 model_ttl > 上一次生效值 > 全局 ttl」解析。
+		SmartTTL bool `json:"smart_ttl"`
+		// ModelTTL 手动按模型覆盖的粘性 TTL（键 "cn:x"/"global:x" 或裸名 → 时长串）。
+		// 裸名同时作用于 cn 与 global；手动值始终优先于自动值。
+		ModelTTL map[string]string `json:"model_ttl"`
+		// AutoApplyInterval 自动调整的最小间隔，默认 "6h"。
+		AutoApplyInterval string `json:"auto_apply_interval"`
+		// EvalInterval 后台评估/落盘节拍，默认 "5m"。只影响统计刷新频率，
+		// 改参频率仍受 auto_apply_interval 与 change_threshold_percent 限制。
+		EvalInterval string `json:"eval_interval"`
+		// SampleWindow 统计样本窗口，默认 "72h"。
+		SampleWindow string `json:"sample_window"`
+		// MinSamples 建议值生效所需的最少有效样本数，默认 20。
+		MinSamples int `json:"min_samples"`
+		// ChangeThresholdPercent 建议值相对当前生效值变化超过该百分比才改动，默认 20。
+		ChangeThresholdPercent int `json:"change_threshold_percent"`
 	} `json:"session_sticky"`
 
 	// Jitter 在 schedule 里。下面几段缺省关闭，旧配置行为不变。
@@ -739,6 +778,11 @@ type Config struct {
 		ForTicks            int    `json:"for_ticks"`
 		ClearTicks          int    `json:"clear_ticks"`
 		SendResolve         bool   `json:"send_resolve"`
+		// PoolPctThreshold 额度池使用率告警阈值（issue #400，model_limits 的
+		// pool.pct）；<= 0 = 关闭（默认关：pct 是推算额度，可能长时间 > 1）。
+		PoolPctThreshold float64 `json:"pool_pct_threshold"`
+		// PoolPctModels 逗号分隔模型全名（如 cn:deepseek-v4.1-flash）；空 = 全部行。
+		PoolPctModels string `json:"pool_pct_models"`
 	} `json:"alerting"`
 
 	// Watchdog 上游目录改版监控：定期对 /v1/models 结果取指纹，变了经告警 webhook 通知。
@@ -757,17 +801,22 @@ type Config struct {
 	} `json:"budget"`
 
 	// 解析后
-	SoftRateDur            time.Duration `json:"-"`
-	SoftRateMaxDur         time.Duration `json:"-"`
-	BreakerCooldownDur     time.Duration `json:"-"`
-	BreakerCooldownMaxD    time.Duration `json:"-"`
-	DegradeCooldownDur     time.Duration `json:"-"`
-	DegradeCooldownMaxD    time.Duration `json:"-"`
-	SessionTTL             time.Duration `json:"-"`
-	SessionGCInterval      time.Duration `json:"-"`
-	BalanceRefreshInterval time.Duration `json:"-"` // 0 = 不启动（enabled=false）
-	TaskSweepInterval      time.Duration `json:"-"` // 0 = 不启动（task_sweep_enabled=false）
-	ExpiringSoonDur        time.Duration `json:"-"`
+	SoftRateDur         time.Duration `json:"-"`
+	SoftRateMaxDur      time.Duration `json:"-"`
+	BreakerCooldownDur  time.Duration `json:"-"`
+	BreakerCooldownMaxD time.Duration `json:"-"`
+	DegradeCooldownDur  time.Duration `json:"-"`
+	DegradeCooldownMaxD time.Duration `json:"-"`
+	SessionTTL          time.Duration `json:"-"`
+	SessionGCInterval   time.Duration `json:"-"`
+	SessionAutoInterval time.Duration `json:"-"`
+	SessionEvalInterval time.Duration `json:"-"`
+	SessionSampleWindow time.Duration `json:"-"`
+	// SessionModelTTL 解析并归一化后的手动按模型 TTL（键 "cn:x"/"global:x"）。
+	SessionModelTTL        map[string]time.Duration `json:"-"`
+	BalanceRefreshInterval time.Duration            `json:"-"` // 0 = 不启动（enabled=false）
+	TaskSweepInterval      time.Duration            `json:"-"` // 0 = 不启动（task_sweep_enabled=false）
+	ExpiringSoonDur        time.Duration            `json:"-"`
 	// KeepaliveRefreshWindowDur 解析后的周期保活临期窗口；空回落 720h，<=0 报错。
 	KeepaliveRefreshWindowDur time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
@@ -989,6 +1038,7 @@ func Default() *Config {
 	c.Server.ShutdownTimeout = "30s"
 	c.Server.MaxPayloadBytes = 64 << 20
 	c.Upstream.RestrictionHoldSeconds = 1800
+	c.Panel.Path = "/panel"
 	c.Panel.PackageDetailLimit = 5
 	c.Update.AutoTime = "04:00"
 	// 账号目录热重载（issue #199）：默认 10s 轮询、连续 2 次确认才删。
@@ -1039,10 +1089,15 @@ func Default() *Config {
 	c.Features.NarrationEnabled = true
 	// 托管 web_search 缺省开启（Claude Code / Codex 的联网能力靠它）；嫌探测轮太贵的可关（#396）。
 	c.Features.HostedWebSearchEnabled = true
+	c.Features.ToolOnlyEnabled = true
 	// 加号绑定号池出口缺省开启：登录也走代理，落盘后钉成该号的固定绑定。
 	// 显式 false 回到「登录直连」，供出口不支持登录域名的部署（如只放行 workbuddy.cn
 	// 的线路登录 codebuddy.ai 站点会 503）按需关掉。
 	c.Features.LoginBindProxy = true
+	// 出口画像（代理池显示出口 IP / 国家 / 住宅或机房 / ISP）缺省开启：
+	// 健康探测成功后经该代理查一次，节点详情与下拉选项直接带出口信息。
+	// 显式 false 关闭第三方查询（ip-api），代理行只留空画像。
+	c.Features.ProxyExitLookup = true
 	// 3D 临时凭证自动签发缺省 true：打开 three_d_enabled 即开箱可用，无须手工收集
 	// ck_t_。显式 false 退回「只用手工凭证表」。
 	c.Features.ThreeDAutoToken = true
@@ -1072,6 +1127,8 @@ func Default() *Config {
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5.0
 	c.Pool.PreferExpiring = true
+	// 到期积分硬路由窗口默认 1 天（仅今日，与旧版行为一致）；上限 7 天。
+	c.Pool.ExpiringFirstDays = 1
 	// 快过期窗口默认 30 天。7 天太窄：奖励积分的批次到期日普遍排在 2～4 周后，
 	// 窗口内常常一个号都不命中，加权形同未开（实测三号池最早批次 22/25/27 天后，
 	// credits_expiring 全 0，选号退化成普通加权）。窗口内是相对紧迫度，放宽不会
@@ -1089,6 +1146,13 @@ func Default() *Config {
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
+	// 智能设定会话粘性：默认开启；按模型缓存时间统计自动应用建议值。
+	c.SessionSticky.SmartTTL = true
+	c.SessionSticky.AutoApplyInterval = "6h"
+	c.SessionSticky.EvalInterval = "5m"
+	c.SessionSticky.SampleWindow = "72h"
+	c.SessionSticky.MinSamples = 20
+	c.SessionSticky.ChangeThresholdPercent = 20
 	// 每会话保留 3 个候选号（暖号复用）；超长不钉默认关（0）。
 	c.SessionSticky.HistoryDepth = 3
 	// 连接池按凭据隔离默认开启：这是身份隔离的一部分，不是性能调优。
@@ -1430,9 +1494,27 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_ALERTING_WEBHOOK_URL"); v != "" {
 		c.Alerting.WebhookURL = v
 	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_THRESHOLD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			c.Alerting.PoolPctThreshold = f
+		}
+	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_MODELS"); v != "" {
+		c.Alerting.PoolPctModels = v
+	}
 	if v := os.Getenv("WB2A_PREFER_EXPIRING"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Pool.PreferExpiring = b
+		}
+	}
+	if v := os.Getenv("WB2A_EXPIRING_TODAY_FIRST"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Pool.ExpiringTodayFirst = b
+		}
+	}
+	if v := os.Getenv("WB2A_EXPIRING_FIRST_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Pool.ExpiringFirstDays = n
 		}
 	}
 }
@@ -1462,6 +1544,8 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_THINKING_CLIENT_PRIORITY", "thinking.client_priority", "bool"},
 		{"WB2A_THINKING_OVERRIDE_SCOPE", "thinking.override_scope", ""},
 		{"WB2A_EXPIRING_SOON", "pool.expiring_soon", ""}, {"WB2A_PREFER_EXPIRING", "pool.prefer_expiring", "bool"},
+		{"WB2A_EXPIRING_TODAY_FIRST", "pool.expiring_today_first", "bool"},
+		{"WB2A_EXPIRING_FIRST_DAYS", "pool.expiring_first_days", "int"},
 		{"WB2A_SCHEDULE_JITTER_MINUTES", "schedule.jitter_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MINUTES", "schedule.account_spread_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MIN_GAP_SECONDS", "schedule.account_spread_min_gap_seconds", "int"},
@@ -1470,6 +1554,8 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_METRICS_ENABLED", "metrics.enabled", "bool"},
 		{"WB2A_BUDGET_DAILY_CREDIT_LIMIT", "budget.daily_credit_limit", "float"},
 		{"WB2A_ALERTING_ENABLED", "alerting.enabled", "bool"}, {"WB2A_ALERTING_WEBHOOK_URL", "alerting.webhook_url", ""},
+		{"WB2A_ALERTING_POOL_PCT_THRESHOLD", "alerting.pool_pct_threshold", "float"},
+		{"WB2A_ALERTING_POOL_PCT_MODELS", "alerting.pool_pct_models", ""},
 	}
 	var out []string
 	for _, field := range fields {
@@ -1572,6 +1658,14 @@ func (c *Config) normalize() error {
 	if err = c.normalizeThinking(); err != nil {
 		return err
 	}
+	// 到期积分硬路由窗口天数：含今天在内的 CST 自然日，1..7；越界/≤0 夹紧（缺键由
+	// Default() 给 1，显式 0 也按 1 处理——关闭由 expiring_today_first 控制）。
+	if c.Pool.ExpiringFirstDays < 1 {
+		c.Pool.ExpiringFirstDays = 1
+	}
+	if c.Pool.ExpiringFirstDays > pool.MaxExpiringFirstDays {
+		c.Pool.ExpiringFirstDays = pool.MaxExpiringFirstDays
+	}
 	// 入站黑名单逐项校验（issue #244）：写错的条目静默跳过等于假安全——运维以为
 	// 封了，实际一条没生效。宁可保存时就 400 点名第几项。
 	for i, entry := range c.Security.IPBlacklist {
@@ -1588,6 +1682,12 @@ func (c *Config) normalize() error {
 	if c.Panel.PackageDetailLimit <= 0 {
 		c.Panel.PackageDetailLimit = 5
 	}
+	// 面板路径写错要保存时就点名，不能静默回落默认路径让用户以为藏起来了。
+	pp, err := server.NormalizePanelPath(c.Panel.Path)
+	if err != nil {
+		return err
+	}
+	c.Panel.Path = pp
 	if c.Watchdog.IntervalSeconds <= 0 {
 		c.Watchdog.IntervalSeconds = 3600
 	}
@@ -1734,6 +1834,59 @@ func (c *Config) normalize() error {
 	}
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
+	}
+	// 智能设定会话粘性（按模型缓存时间统计自动调参）：时长与阈值校验。
+	if c.SessionAutoInterval, err = time.ParseDuration(c.SessionSticky.AutoApplyInterval); err != nil {
+		return fmt.Errorf("session_sticky.auto_apply_interval: %w", err)
+	}
+	if c.SessionAutoInterval <= 0 {
+		return fmt.Errorf("session_sticky.auto_apply_interval: 必须大于 0")
+	}
+	if c.SessionEvalInterval, err = time.ParseDuration(c.SessionSticky.EvalInterval); err != nil {
+		return fmt.Errorf("session_sticky.eval_interval: %w", err)
+	}
+	if c.SessionEvalInterval <= 0 {
+		return fmt.Errorf("session_sticky.eval_interval: 必须大于 0")
+	}
+	if c.SessionSampleWindow, err = time.ParseDuration(c.SessionSticky.SampleWindow); err != nil {
+		return fmt.Errorf("session_sticky.sample_window: %w", err)
+	}
+	if c.SessionSampleWindow <= 0 {
+		return fmt.Errorf("session_sticky.sample_window: 必须大于 0")
+	}
+	if c.SessionSticky.MinSamples <= 0 {
+		c.SessionSticky.MinSamples = 20
+	}
+	if c.SessionSticky.ChangeThresholdPercent < 0 || c.SessionSticky.ChangeThresholdPercent > 90 {
+		return fmt.Errorf("session_sticky.change_threshold_percent: 合法区间 0~90")
+	}
+	if c.SessionSticky.ChangeThresholdPercent == 0 {
+		c.SessionSticky.ChangeThresholdPercent = 20
+	}
+	// 手动按模型 TTL：裸名展开为 cn/global 两域（与 models.hidden 同规则）。
+	c.SessionModelTTL = nil
+	if len(c.SessionSticky.ModelTTL) > 0 {
+		out := make(map[string]time.Duration, len(c.SessionSticky.ModelTTL)*2)
+		for k, v := range c.SessionSticky.ModelTTL {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" {
+				return fmt.Errorf("session_sticky.model_ttl: 模型名为空")
+			}
+			d, derr := time.ParseDuration(strings.TrimSpace(v))
+			if derr != nil {
+				return fmt.Errorf("session_sticky.model_ttl[%s]: %w", k, derr)
+			}
+			if d <= 0 {
+				return fmt.Errorf("session_sticky.model_ttl[%s]: 必须大于 0", k)
+			}
+			if strings.HasPrefix(key, "cn:") || strings.HasPrefix(key, "global:") {
+				out[key] = d
+			} else {
+				out["cn:"+key] = d
+				out["global:"+key] = d
+			}
+		}
+		c.SessionModelTTL = out
 	}
 	// 负值视为「用默认」：HistoryDepth 0/负 → session.New 内取 3；MaxMessages 负 → 不限。
 	if c.SessionSticky.HistoryDepth < 0 {
@@ -2174,7 +2327,7 @@ func (c *Config) normalizeAlerting() error {
 	a := &c.Alerting
 	if a.IntervalSeconds < 0 || a.TimeoutSeconds < 0 || a.StartupGraceSeconds < 0 ||
 		a.MinHealthyCN < 0 || a.MinHealthyGlobal < 0 || a.RecoverHealthy < 0 ||
-		a.BreakerThreshold < 0 || a.ForTicks < 0 || a.ClearTicks < 0 {
+		a.BreakerThreshold < 0 || a.ForTicks < 0 || a.ClearTicks < 0 || a.PoolPctThreshold < 0 {
 		return fmt.Errorf("alerting: 数值不得为负")
 	}
 	if a.IntervalSeconds == 0 {

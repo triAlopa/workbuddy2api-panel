@@ -854,6 +854,13 @@ func Classify(status int, body string) ErrKind {
 		strings.Contains(body, "工具调用与工具结果不匹配") {
 		return ErrToolMismatch
 	}
+	// 11153「must end with a user message」：个别模型拒绝「工具结果后直接跟用户
+	// 消息」的历史。请求形态级拒绝、与账号无关——归请求级 fail-fast，别落 ErrClient
+	// 把健康号轮转一遍（handler 在分类前会先做一次插空 assistant 的重试，见
+	// aftertools.go；走到这里说明修过仍被拒，按参数错误透传 400）。
+	if IsAfterToolsRefused(body) {
+		return ErrBadParams
+	}
 	// 音色未配置（TTS 专用）：上游用 **500 外壳** + code 10000 报
 	// "get voice config failed: voice X not found in Rainbow"，2026-11-20 真号实测。
 	// 音色表是全局配置、与账号无关，同一请求换任何号都是同一句；落 ErrServer 会让
@@ -2010,11 +2017,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			kind := Classify(resp.StatusCode, string(raw))
 			// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
 			// 200 字符时连 `retry_policy:{retry:true,retry_af…` 都截在值前面（#188
-			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。512 足够把业务码、
-			// 文案、retry_policy 与 requestId 一起带出来，又不至于把日志冲成一片。
+			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。1024 能把业务码、
+			// 文案、retry_policy 与 requestId 一起带出来，也覆盖带嵌套 data/error
+			// 对象的较长信封，又不至于把日志冲成一片。
 			// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 512))
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 1024))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。

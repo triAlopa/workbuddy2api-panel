@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -69,6 +70,9 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.HostedWebSearchEnabled {
 		t.Error("features.hosted_web_search_enabled 示例值应为 true（默认开启）")
 	}
+	if !c.Features.ToolOnlyEnabled {
+		t.Error("features.toolonly_enabled 示例值应为 true（默认开启）")
+	}
 	// 加号绑定号池出口默认开：示例里必须看得见，否则用户不知道登录本身也走代理池。
 	if !c.Features.LoginBindProxy {
 		t.Error("features.login_bind_proxy 示例值应为 true（默认开启）")
@@ -110,5 +114,67 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Pool.QuotaScanIntervalMinutes != 360 || c.Pool.QuotaScanBatch != 4 || c.Pool.QuotaScanMaxFails != 3 {
 		t.Errorf("pool.quota_scan_* 示例应为 360 / 4 / 3: %d / %d / %d",
 			c.Pool.QuotaScanIntervalMinutes, c.Pool.QuotaScanBatch, c.Pool.QuotaScanMaxFails)
+	}
+	// 额度池使用率告警（issue #400）：默认关闭，两个键必须在示例里看得见。
+	if c.Alerting.PoolPctThreshold != 0 || !strings.Contains(string(raw), `"pool_pct_threshold"`) ||
+		!strings.Contains(string(raw), `"pool_pct_models"`) {
+		t.Error("alerting.pool_pct_threshold / pool_pct_models 示例应存在且阈值默认 0（关闭）")
+	}
+}
+
+// TestConfigExampleCoversAllConfigKeys 示例必须把 Config 默认序列化出的每个键都写出来
+// （值不同没关系，键缺失才是问题：用户从示例建配置时看不到这项，只有读代码才知道有它）。
+// 只查「Config 有而示例缺」，示例里多出的注释键（_comment 等）不参与比较。
+func TestConfigExampleCoversAllConfigKeys(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config.example.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ex map[string]any
+	if err := json.Unmarshal(raw, &ex); err != nil {
+		t.Fatal(err)
+	}
+	def, err := ParseConfig([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var full map[string]any
+	if err := json.Unmarshal(b, &full); err != nil {
+		t.Fatal(err)
+	}
+	exKeys, allKeys := map[string]bool{}, map[string]bool{}
+	flattenConfigKeys("", ex, exKeys)
+	flattenConfigKeys("", full, allKeys)
+	var missing []string
+	for k := range allKeys {
+		if !exKeys[k] {
+			missing = append(missing, k)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		t.Errorf("config.example.json 缺少 Config 字段（%d 项）: %v", len(missing), missing)
+	}
+}
+
+func flattenConfigKeys(prefix string, v any, out map[string]bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	for k, val := range m {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		key := k
+		if prefix != "" {
+			key = prefix + "." + k
+		}
+		out[key] = true
+		flattenConfigKeys(key, val, out)
 	}
 }
