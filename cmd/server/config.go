@@ -523,9 +523,11 @@ type Config struct {
 		// 才走 global，否则回 cn；"auto" = 两域目录都已知时按「可接号数」取多，
 		// 平手回 cn。目录未知（未探测/探测失败）的域不参与选择，一律退回 cn——
 		// 宁可回到现状，也不把裸名打到没有这个模型的域上（上游回请求级 4xx，
-		// 换号也没用）。只作用于 chat 主路径（/v1/chat/completions、/v1/messages、
-		// /v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀与别名目标
-		// 永远不被改写。面板保存后经 livecfg 热生效，无需重启。
+		// 换号也没用）。"mix"（fork 扩展）：国际免费有可接号时优先 global 免费；
+		// 免费不可用后在 CN 与 global 付费变体（目录 paidId）之间按可接号数加权随机，
+		// 让国际版积分也能被用掉。只作用于 chat 主路径（/v1/chat/completions、
+		// /v1/messages、/v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀
+		// 与别名目标永远不被改写。面板保存后经 livecfg 热生效，无需重启。
 		BareRealm string `json:"bare_realm"`
 		// Routes 模型路由表（对齐上游 #20）：数组顺序即优先级，首条命中生效。
 		// match 对客户端原发裸名做 * / ? 通配（大小写不敏感），不能带域前缀；
@@ -1740,10 +1742,10 @@ func (c *Config) normalize() error {
 	}
 	// 裸名域偏好（issue #320）：写错的值静默跳过等于「配了不生效」，保存时就点名。
 	switch v := strings.ToLower(strings.TrimSpace(c.Models.BareRealm)); v {
-	case "", "cn", "global", "auto":
+	case "", "cn", "global", "auto", "mix":
 		c.Models.BareRealm = v
 	default:
-		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
+		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto / mix）", c.Models.BareRealm)
 	}
 	switch v := strings.ToLower(strings.TrimSpace(c.Upstream.ClientPlatform)); v {
 	case "", "windows":

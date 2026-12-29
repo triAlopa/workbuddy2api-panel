@@ -2,6 +2,10 @@
 // models.bare_realm 决定实际出站域。默认（空 / cn）零变化；显式 cn: / global:
 // 前缀与别名目标永远不被改写。
 //
+// mix 档（fork 扩展）：国际免费模型有号可接时优先 global；国际免费不可用后，
+// 在 CN（同名付费档）与 global 付费变体（目录 ModelRateLimitCap 的 paidId）之间
+// 按可接号数加权随机，让国际版积分也能被用掉。只对裸名主路径生效。
+//
 // 为什么目录是硬前提：选号链路的 realm 过滤（PickExcludingForRealm）只保证
 // 「挑到的号在这个域且健康」，不保证该域真的有这个模型——两域目录并不同
 // （cn: hunyuan-image-alpha 这类媒体模型 global 就没有）。裸名若取全池，一旦
@@ -11,9 +15,13 @@
 package server
 
 import (
+	"math/rand/v2"
 	"slices"
 	"strings"
 )
+
+// mixRealmRoll 可替换以便测试随机分支；生产用 math/rand/v2.IntN。
+var mixRealmRoll = rand.IntN
 
 // bareRealmChoice 裸名域偏好的纯判定（可测）。cnIDs / glNames 传 nil 表示该域
 // 目录未知（不参与选择）；capCN / capGL 是该域对 bare 的可接号数
@@ -49,6 +57,31 @@ func bareRealmChoice(pref, bare string, cnIDs, glNames []string, capCN, capGL in
 		}
 	}
 	return "cn"
+}
+
+// mixRealmChoice 是 models.bare_realm="mix" 的纯判定（可测）。
+//
+// 规则：
+//  1. 国际免费模型有可接号（freeCap>0）→ 优先 global + bare（免费，不扣积分）；
+//  2. 否则在 CN 可接号（cnCap）与 global 付费变体（paidCap）之间按可接号数加权随机；
+//     roll ∈ [0, cnCap+paidCap) 由调用方给出；
+//  3. 任一边没有可接号时选另一边；两边都不可用、或目录没有付费变体 → cn + bare（现状错误路径）。
+//
+// paidID 是 global 付费变体 id（如 deepseek-v4.1-flash-sg）；空表示目录未声明变体。
+func mixRealmChoice(bare, paidID string, cnCap, freeCap, paidCap, roll int) (realm, model string) {
+	if freeCap > 0 {
+		return "global", bare
+	}
+	if paidID == "" || paidCap <= 0 {
+		return "cn", bare
+	}
+	if cnCap <= 0 {
+		return "global", paidID
+	}
+	if roll < cnCap {
+		return "cn", bare
+	}
+	return "global", paidID
 }
 
 // routeModelTarget 返回裸模型名命中的第一条路由目标（可带 cn:/global: 前缀）。
@@ -192,4 +225,70 @@ func (h *Handler) bareRealmRoute(bare string) string {
 		glNames, _ = h.fetchGlobalModels()
 	}
 	return bareRealmChoice(pref, bare, cnIDs, glNames, capCN, capGL)
+}
+
+// bareRealmRouteFor 返回裸名请求的实际域与出站模型。只有 mix 档可能把
+// 出站模型切到 global 付费变体（如 deepseek-v4.1-flash-sg）；其余档位保持
+// 原 bare 模型名，零回归。
+func (h *Handler) bareRealmRouteFor(bare string) (realm, model string) {
+	if strings.ToLower(strings.TrimSpace(h.loadLive().BareRealm)) == "mix" {
+		return h.bareRealmRouteMix(bare)
+	}
+	return h.bareRealmRoute(bare), bare
+}
+
+// bareRealmRouteMix 实现 models.bare_realm="mix"：
+//   - global 免费模型有可接号 → global + bare（优先免费）；
+//   - 免费不可用（额度满/冷却/无号）时，在 CN 的同名模型（付费）与 global 的
+//     付费变体之间按可接号数加权随机；某个域不可用就只用另一个；
+//   - 两边都不可用，或目录里没有付费变体 → 回 cn + bare，交给原有错误路径。
+//
+// 目录是硬前提：global 免费与付费变体都要求目录快照里确有；CN 也要在 CN 目录
+// 里查到同名模型，否则 cnCap=0。这样不会把裸名打到没有该模型的域上。
+func (h *Handler) bareRealmRouteMix(bare string) (string, string) {
+	if h.cfg.Upstream == nil || !h.cfg.GlobalEnabled {
+		return "cn", bare
+	}
+	// global 目录（免费档）与付费变体来自同一份探测；缓存为空才补一次探测。
+	glNames := h.cfg.Upstream.GlobalModelsSnapshot()
+	if len(glNames) == 0 {
+		glNames, _ = h.fetchGlobalModels()
+	}
+	paidID := ""
+	for _, mi := range h.cfg.Upstream.PaidVariantModels("global") {
+		if mi.PaidVariantOf == bare && mi.ID != "" {
+			paidID = mi.ID
+			break
+		}
+	}
+	glHas := slices.Contains(glNames, bare)
+	if !glHas && paidID == "" {
+		return "cn", bare
+	}
+	freeCap := 0
+	if glHas {
+		freeCap, _ = h.cfg.Pool.CapacityForModel(bare, "global")
+	}
+	if freeCap > 0 {
+		// 国际免费窗口内：优先免费，不碰国际积分。
+		return "global", bare
+	}
+	paidCap := 0
+	if paidID != "" {
+		paidCap, _ = h.cfg.Pool.CapacityForModel(paidID, "global")
+	}
+	// CN 域必须目录里确实有这个模型；目录未知/没有则 cnCap=0，不把请求打过去。
+	cnCap := 0
+	var cnIDs []string
+	for _, mi := range h.fetchDynamicModels() {
+		cnIDs = append(cnIDs, mi.ID)
+	}
+	if slices.Contains(cnIDs, bare) {
+		cnCap, _ = h.cfg.Pool.CapacityForModel(bare, "cn")
+	}
+	roll := 0
+	if total := cnCap + paidCap; total > 0 {
+		roll = mixRealmRoll(total)
+	}
+	return mixRealmChoice(bare, paidID, cnCap, 0, paidCap, roll)
 }

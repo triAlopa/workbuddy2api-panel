@@ -57,6 +57,35 @@ func TestBareRealmChoice(t *testing.T) {
 	}
 }
 
+// mixRealmChoice 的判定表：免费优先；免费不可用后在 CN 与 global 付费变体之间
+// 按可接号数加权随机；只有一边可用时选可用边；都不可用回 cn。
+func TestMixRealmChoice(t *testing.T) {
+	const bare, paid = "deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"
+	cases := []struct {
+		name                    string
+		paidID                  string
+		cnCap, freeCap, paidCap int
+		roll                    int
+		wantRealm, wantModel    string
+	}{
+		{"free-preferred", paid, 2, 1, 1, 0, "global", bare},
+		{"free-preferred-any-roll", paid, 2, 1, 1, 99, "global", bare},
+		{"paid-roll-cn-first", paid, 2, 0, 1, 0, "cn", bare},
+		{"paid-roll-cn-edge", paid, 2, 0, 1, 1, "cn", bare},
+		{"paid-roll-global", paid, 2, 0, 1, 2, "global", paid},
+		{"cn-zero-uses-paid", paid, 0, 0, 1, 0, "global", paid},
+		{"paid-zero-uses-cn", paid, 2, 0, 0, 0, "cn", bare},
+		{"no-paid-id", "", 2, 0, 1, 2, "cn", bare},
+		{"both-zero", paid, 0, 0, 0, 0, "cn", bare},
+	}
+	for _, tc := range cases {
+		realm, model := mixRealmChoice(bare, tc.paidID, tc.cnCap, tc.freeCap, tc.paidCap, tc.roll)
+		if realm != tc.wantRealm || model != tc.wantModel {
+			t.Errorf("%s: mixRealmChoice = (%q,%q), want (%q,%q)", tc.name, realm, model, tc.wantRealm, tc.wantModel)
+		}
+	}
+}
+
 // routeCatalog 上游目录探测的返回体（v3/config 与企业端点解析的都是这个形状，
 // 与 hidden_models_test 的 fake 同口径）。
 func routeCatalog(ids ...string) string {

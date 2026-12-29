@@ -58,7 +58,9 @@ type Snapshot struct {
 	ModelAliases     map[string]string // 客户端名 → 真实模型名（键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
 	// BareRealm 裸名域偏好（config models.bare_realm，issue #320）："" / "cn" =
 	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
-	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。
+	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn；"mix" = 国际免费有号时优先
+	// global 免费，免费不可用后在 CN 与 global 付费变体之间按可接号数加权随机。
+	// 目录未知一律退回 cn。
 	BareRealm string
 	// ModelRoutes 模型路由表（config models.routes，对齐上游 #20）：按顺序取第一条
 	// 命中，把客户端发的裸模型名改写到目标域/模型。规则只在客户端没写 cn:/global:

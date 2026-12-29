@@ -39,6 +39,7 @@ func TestSaveConfigBareRealm(t *testing.T) {
 		{`{"models":{"bare_realm":"global"}}`, "global"},
 		{`{"models":{"bare_realm":""}}`, ""},
 		{`{"models":{"bare_realm":"AUTO"}}`, "auto"}, // 与启动同口径：normalize 归一小写
+		{`{"models":{"bare_realm":"MIX"}}`, "mix"},   // fork 扩展：免费优先 + 付费变体混用
 	} {
 		if _, err := saveConfig([]byte(tc.body), path, live, p, up, sch, nil, nil, cfg); err != nil {
 			t.Fatalf("save %s: %v", tc.body, err)

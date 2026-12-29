@@ -1566,8 +1566,32 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// models.bare_realm 重选域。默认档（空/cn）bareRealmRoute 原样返回 cn，行为零变化；
 	// 选出 global 时 realm 与粘性键都要跟上（见下方 stickyModel），出站 body 剥前缀后
 	// 上游只认裸名，不受影响。别名接管的目标自带域指向，偏好不再介入。
+	//
+	// mix 档（fork 扩展）在国际免费不可用后可能把出站模型切到 global 付费变体
+	// （如 deepseek-v4.1-flash-sg）：body 同步改写，选号/账本/粘性都按 curModel；
+	// routeModel 也改成实际出站名，日志里能直接看出走的是哪个域/哪个档。
 	if bareFromClient && modelEcho == "" && !routed {
-		realm = h.bareRealmRoute(bareModel)
+		realm, curModel = h.bareRealmRouteFor(bareModel)
+		if curModel != bareModel {
+			rewritten := false
+			var obj map[string]any
+			if json.Unmarshal(body, &obj) == nil {
+				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
+					obj["model"] = curModel
+					if nb, merr := json.Marshal(obj); merr == nil {
+						body = nb
+						routeModel = realm + ":" + curModel
+						modelEcho = peek.Model
+						rewritten = true
+						log.Printf("INFO: [server] bare realm mix: %s -> %s (realm %s)", peek.Model, curModel, realm)
+					}
+				}
+			}
+			if !rewritten {
+				// body 改写失败：保持原有 cn 裸名路径，不把错误模型名送上游。
+				realm, curModel = "cn", bareModel
+			}
+		}
 	}
 	// poolQuotaPair：deepseek-v4.1-flash → deepseek-v4-flash 这一对额外要求「本域账号
 	// 全部处于该模型的 6004 冷却中」才降级（issue #306）。v4.1 的免费窗口是按账号 24h
@@ -1685,7 +1709,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	modelRate := ""
 	if h.cfg.Upstream != nil {
-		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
+		modelRate = h.cfg.Upstream.ModelRate(realm, curModel)
 	}
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。

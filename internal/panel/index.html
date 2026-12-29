@@ -2599,8 +2599,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                   <option value="">固定 cn（默认，现状）</option>
                   <option value="global">global 优先，不可用回 cn</option>
                   <option value="auto">auto — 两域按可接号数取多</option>
+                  <option value="mix">mix — 国际免费优先，之后 CN / 国际付费随机</option>
                 </select>
-                <span class="hint">不带 cn:/global: 前缀的请求走哪个域（issue #320）；只对对话主路径生效，目录里没有该模型的域不会被选中，保存即热生效</span></label>
+                <span class="hint">不带 cn:/global: 前缀的请求走哪个域（issue #320）；只对对话主路径生效，目录里没有该模型的域不会被选中，保存即热生效。mix 档（fork 扩展）：国际免费有号先走免费，免费不可用后在 CN 与国际付费变体间按可接号数加权随机</span></label>
             </div>
             <div class="switch"><span class="lb">用量报表归并模型别名</span>
               <input type="checkbox" name="models_merge_aliases_in_usage"></div>

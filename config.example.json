@@ -141,7 +141,7 @@
     "three_d_auto_token": true
   },
   "models": {
-    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。allowed: 模型白名单（issue #68），条目语法同 hidden；空数组 = 不启用（默认放行全部）；非空时仅白名单内模型可列出与调用，与 hidden 共存取交集。bare_realm: 裸名（不带 cn:/global: 前缀）的域偏好（issue #320），三档：留空/cn=固定走 cn（默认，现状）；global=global 有健康号且该域目录确有这个模型才走，否则回 cn；auto=两域目录都已知时按可接号数取多、平手回 cn。目录未知的域不参与，宁可回 cn 也不打没有该模型的域（上游回请求级 4xx 不换号）。merge_aliases_in_usage: 统计层模型别名归并，默认 false；开启后用量页/模型窗口额度把 aliases 的客户端名并到真实模型（只改报表口径，不动路由），保存即热生效。",
+    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。allowed: 模型白名单（issue #68），条目语法同 hidden；空数组 = 不启用（默认放行全部）；非空时仅白名单内模型可列出与调用，与 hidden 共存取交集。bare_realm: 裸名（不带 cn:/global: 前缀）的域偏好（issue #320），四档：留空/cn=固定走 cn（默认，现状）；global=global 有健康号且该域目录确有这个模型才走，否则回 cn；auto=两域目录都已知时按可接号数取多、平手回 cn；mix=fork 扩展，国际免费有可接号时优先 global 免费，免费不可用后在 CN 与国际付费变体（目录 paidId）间按可接号数加权随机。目录未知的域不参与，宁可回 cn 也不打没有该模型的域（上游回请求级 4xx 不换号）。merge_aliases_in_usage: 统计层模型别名归并，默认 false；开启后用量页/模型窗口额度把 aliases 的客户端名并到真实模型（只改报表口径，不动路由），保存即热生效。",
     "hidden": [],
     "allowed": [],
     "aliases": [],
